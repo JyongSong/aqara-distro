@@ -1,11 +1,10 @@
 import { createAdminClient } from '@/lib/supabase/admin'
-import { getErpTrackingNumber } from '@/lib/erp'
+import { getErpShipmentInfo } from '@/lib/erp'
 import { sendSms } from '@/lib/sms'
 import { getActiveBoxTypes, getRequiredBoxTypes, hasRequiredBoxIds, type BoxIds } from '@/lib/box-ids'
 import { NextRequest, NextResponse } from 'next/server'
 
 const APP_URL = 'https://aqara-distro.vercel.app'
-const CARRIER  = '한진택배'
 
 // ERP에 송장번호가 생기면 자동으로 SHIPPED 처리
 // 단, 설정에서 활성화된 품목(K100/L100)이 포함된 주문은 해당 품목의 박스 ID까지 등록되어야 SHIPPED 처리
@@ -50,7 +49,11 @@ export async function GET(request: NextRequest) {
 
   for (const order of orders ?? []) {
     const storedTracking = order.tracking_number as string | null
-    const trackingNo = storedTracking ?? await getErpTrackingNumber(order.order_number)
+    let trackingNo = storedTracking
+    let carrier: string | null = null
+    if (!trackingNo) {
+      ;({ trackingNo, carrier } = await getErpShipmentInfo(order.order_number))
+    }
     if (!trackingNo) continue
 
     const wasAlreadyShipped = order.status === 'SHIPPED'
@@ -81,6 +84,11 @@ export async function GET(request: NextRequest) {
       continue
     }
 
+    // 송장번호는 이미 저장돼 있어 ERP를 조회하지 않은 경우, SMS용 택배사만 조회
+    if (!carrier && storedTracking) {
+      carrier = (await getErpShipmentInfo(order.order_number)).carrier
+    }
+
     // 복수 송장은 첫 번째만 SMS에 표시
     const firstTracking = trackingNo.split('\n')[0]
 
@@ -104,7 +112,7 @@ export async function GET(request: NextRequest) {
       .map(i => `${i.product?.name ?? '상품'} x${i.quantity}`)
       .join('\n')
 
-    const trackingLine  = `송장번호: ${firstTracking}\n택배사: ${CARRIER}\n`
+    const trackingLine  = `송장번호: ${firstTracking}\n${carrier ? `택배사: ${carrier}\n` : ''}`
 
     await Promise.all([
       sendSms(retailerPhone,

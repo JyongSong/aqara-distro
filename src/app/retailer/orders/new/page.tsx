@@ -434,7 +434,7 @@ function NewOrderForm() {
             <ul className="space-y-0.5">
               <li className="flex gap-1.5"><span aria-hidden>•</span><span>영업일 <span className="font-semibold">오전 11:30 이전</span> 발주 건 → 당일 출고</span></li>
               <li className="flex gap-1.5"><span aria-hidden>•</span><span>11:30 이후 · 주말/공휴일 발주 건 → 익영업일 출고</span></li>
-              <li className="flex gap-1.5"><span aria-hidden>•</span><span>출고되면 <span className="font-semibold">송장번호를 문자로 안내</span>드립니다. (한진택배, 수령까지 1~2일 소요)</span></li>
+              <li className="flex gap-1.5"><span aria-hidden>•</span><span>출고되면 <span className="font-semibold">송장번호를 문자로 안내</span>드립니다. (CJ대한통운, 수령까지 1~2일 소요)</span></li>
             </ul>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

@@ -23,35 +23,43 @@ export async function getErpPool(): Promise<sql.ConnectionPool> {
   return _pool
 }
 
-/**
- * NO_SONG / DC_RMK 에서 숫자만 추출하여 중복 제거 후 줄바꿈으로 합침
- * DC_RMK 형식: "462165832181/462165832192/텍스트 ..."
- */
-function extractTrackingNumbers(noSong: string | null, dcRmk: string | null): string | null {
-  const seen = new Set<string>()
+/** ERP 배송사 코드(CD_DLV_SHOP) → 택배사 이름 */
+const CARRIER_NAMES: Record<string, string> = {
+  '004': '한진택배',
+  '055': 'CJ대한통운',
+}
 
-  const addDigits = (raw: string) => {
-    const d = raw.replace(/\D/g, '')
-    if (d.length >= 8) seen.add(d)
-  }
+export function carrierName(code: string | null | undefined): string | null {
+  if (!code) return null
+  return CARRIER_NAMES[code.trim()] ?? null
+}
 
-  if (noSong) addDigits(noSong)
-  if (dcRmk) dcRmk.split('/').forEach(addDigits)
+/** 문자열에서 8자리 이상 숫자 덩어리(송장번호)를 추출해 set에 추가. 구분자: / , 줄바꿈 공백 */
+function addTrackingNumbers(target: Set<string>, raw: string | null | undefined) {
+  if (!raw) return
+  raw.split(/[\/,\n]+/).forEach(part => {
+    const d = part.replace(/\D/g, '')
+    if (d.length >= 8) target.add(d)
+  })
+}
 
-  if (seen.size === 0) return null
-  return Array.from(seen).join('\n')
+export type ErpShipmentInfo = {
+  /** 복수 송장은 줄바꿈으로 구분 */
+  trackingNo: string | null
+  /** 택배사 이름 (알 수 없으면 null) */
+  carrier: string | null
 }
 
 /**
- * 주문번호(NO_PO_PARTNER)로 ERP 송장번호 조회
- * 1순위: CZ_PU_INOUT_CONF_PROC (NO_SONG + DC_RMK)
- * 2순위: CZ_SA_ORDER.NO_SONG
+ * 주문번호(SA_SOL.NO_ORDER_ON)로 ERP 송장번호/택배사 조회
+ * 1순위: MM_QTIO (출고 수불) NO_SONG + CD_DLV_SHOP — 한진/CJ 모두 기록됨
+ * 2순위: CZ_PU_INOUT_CONF_PROC (NO_SONG + DC_RMK) — 한진 연동 테이블
+ * 3순위: CZ_SA_ORDER.NO_SONG
  */
-export async function getErpTrackingNumber(orderNumber: string): Promise<string | null> {
+export async function getErpShipmentInfo(orderNumber: string): Promise<ErpShipmentInfo> {
   try {
     const pool = await getErpPool()
 
-    // 1. Get NO_SO and CD_COMPANY from SA_SOL (partner order number is stored in NO_ORDER_ON)
     const solResult = await pool.request()
       .input('orderNumber', sql.VarChar(100), orderNumber)
       .query(`
@@ -64,40 +72,57 @@ export async function getErpTrackingNumber(orderNumber: string): Promise<string 
 
     if (solResult.recordset.length === 0) {
       console.log(`[erp] No matching SA_SOL record found for NO_ORDER_ON = ${orderNumber}`)
-      return null
+      return { trackingNo: null, carrier: null }
     }
 
     const allTrackingNumbers = new Set<string>()
+    let carrier: string | null = null
 
     for (const sol of solResult.recordset) {
       const noSo = sol.NO_SO as string | undefined
       const cdCompany = sol.CD_COMPANY as string | undefined
       if (!noSo || !cdCompany) continue
 
-      // Priority 1: CZ_PU_INOUT_CONF_PROC via SA_GIRL
-      const girlResult = await pool.request()
+      const found = new Set<string>()
+
+      // 1순위: MM_QTIO (NO_PSO_MGMT = 수주번호)
+      const qtio = await pool.request()
         .input('noSo', sql.VarChar(100), noSo)
         .input('cdCompany', sql.VarChar(7), cdCompany)
         .query(`
-          SELECT DISTINCT NO_GIR
-          FROM NEOE.SA_GIRL
-          WHERE CD_COMPANY = @cdCompany
-            AND NO_SO = @noSo
+          SELECT DISTINCT
+            NULLIF(LTRIM(RTRIM(Q.NO_SONG)), '')     AS no_song,
+            NULLIF(LTRIM(RTRIM(Q.CD_DLV_SHOP)), '') AS carrier_code
+          FROM NEOE.MM_QTIO Q
+          WHERE Q.CD_COMPANY = @cdCompany
+            AND Q.NO_PSO_MGMT = @noSo
+            AND NULLIF(LTRIM(RTRIM(Q.NO_SONG)), '') IS NOT NULL
         `)
+      for (const row of qtio.recordset) {
+        addTrackingNumbers(found, row.no_song)
+        carrier ??= carrierName(row.carrier_code)
+      }
 
-      if (girlResult.recordset.length > 0) {
+      // 2순위: CZ_PU_INOUT_CONF_PROC via SA_GIRL
+      if (found.size === 0) {
+        const girlResult = await pool.request()
+          .input('noSo', sql.VarChar(100), noSo)
+          .input('cdCompany', sql.VarChar(7), cdCompany)
+          .query(`
+            SELECT DISTINCT NO_GIR
+            FROM NEOE.SA_GIRL
+            WHERE CD_COMPANY = @cdCompany
+              AND NO_SO = @noSo
+          `)
         const noGirList = girlResult.recordset.map(r => r.NO_GIR).filter(Boolean) as string[]
-        
+
         if (noGirList.length > 0) {
           const request = pool.request()
           request.input('cdCompany', sql.VarChar(7), cdCompany)
-          
           const paramNames = noGirList.map((_, i) => `gir_${i}`)
-          paramNames.forEach((name, i) => {
-            request.input(name, sql.VarChar(100), noGirList[i])
-          })
+          paramNames.forEach((name, i) => request.input(name, sql.VarChar(100), noGirList[i]))
 
-          const queryStr = `
+          const procResult = await request.query(`
             SELECT DISTINCT
               NULLIF(LTRIM(RTRIM(P.NO_SONG)), '') AS no_song,
               NULLIF(LTRIM(RTRIM(P.DC_RMK)),  '') AS dc_rmk
@@ -106,61 +131,45 @@ export async function getErpTrackingNumber(orderNumber: string): Promise<string 
               AND P.NO_RCV IN (${paramNames.map(p => `@${p}`).join(', ')})
               AND (NULLIF(LTRIM(RTRIM(P.NO_SONG)), '') IS NOT NULL
                 OR NULLIF(LTRIM(RTRIM(P.DC_RMK)),  '') IS NOT NULL)
-          `
-          
-          const procResult = await request.query(queryStr)
-          
-          if (procResult.recordset.length > 0) {
-            procResult.recordset.forEach(row => {
-              const extracted = extractTrackingNumbers(row.no_song, row.dc_rmk)
-              if (extracted) {
-                extracted.split('\n').forEach(num => {
-                  if (num) allTrackingNumbers.add(num)
-                })
-              }
-            })
+          `)
+          for (const row of procResult.recordset) {
+            addTrackingNumbers(found, row.no_song)
+            addTrackingNumbers(found, row.dc_rmk)
           }
+          // 이 테이블은 한진 연동 전용
+          if (found.size > 0) carrier ??= CARRIER_NAMES['004']
         }
       }
 
-      // If we found tracking numbers via Priority 1, we don't need to check Priority 2 for this order
-      if (allTrackingNumbers.size > 0) {
-        continue
+      // 3순위: CZ_SA_ORDER.NO_SONG
+      if (found.size === 0) {
+        const r3 = await pool.request()
+          .input('noSo', sql.VarChar(100), noSo)
+          .input('cdCompany', sql.VarChar(7), cdCompany)
+          .query(`
+            SELECT DISTINCT
+              NULLIF(LTRIM(RTRIM(CZ.NO_SONG)), '')     AS no_song,
+              NULLIF(LTRIM(RTRIM(CZ.CD_DLV_SHOP)), '') AS carrier_code
+            FROM NEOE.CZ_SA_ORDER CZ
+            WHERE CZ.CD_COMPANY = @cdCompany
+              AND CZ.NO_ORDER = @noSo
+              AND NULLIF(LTRIM(RTRIM(CZ.NO_SONG)), '') IS NOT NULL
+          `)
+        for (const row of r3.recordset) {
+          addTrackingNumbers(found, row.no_song)
+          carrier ??= carrierName(row.carrier_code)
+        }
       }
 
-      // Priority 2: CZ_SA_ORDER.NO_SONG
-      const r2 = await pool.request()
-        .input('noSo', sql.VarChar(100), noSo)
-        .input('cdCompany', sql.VarChar(7), cdCompany)
-        .query(`
-          SELECT DISTINCT NULLIF(LTRIM(RTRIM(CZ.NO_SONG)), '') AS tracking_no
-          FROM NEOE.CZ_SA_ORDER CZ
-          WHERE CZ.CD_COMPANY = @cdCompany
-            AND CZ.NO_ORDER = @noSo
-            AND NULLIF(LTRIM(RTRIM(CZ.NO_SONG)), '') IS NOT NULL
-        `)
-
-      if (r2.recordset.length > 0) {
-        r2.recordset.forEach(row => {
-          if (row.tracking_no) {
-            row.tracking_no.split('\n').forEach((num: string) => {
-              const cleaned = num.replace(/\D/g, '')
-              if (cleaned.length >= 8) {
-                allTrackingNumbers.add(cleaned)
-              }
-            })
-          }
-        })
-      }
+      found.forEach(n => allTrackingNumbers.add(n))
     }
 
-    if (allTrackingNumbers.size > 0) {
-      return Array.from(allTrackingNumbers).join('\n')
+    return {
+      trackingNo: allTrackingNumbers.size > 0 ? Array.from(allTrackingNumbers).join('\n') : null,
+      carrier,
     }
-
-    return null
   } catch (error) {
     console.error(`[erp] Error fetching tracking number for ${orderNumber}:`, error)
-    return null
+    return { trackingNo: null, carrier: null }
   }
 }

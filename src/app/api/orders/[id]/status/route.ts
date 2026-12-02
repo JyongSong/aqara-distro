@@ -1,7 +1,7 @@
 import { createAdminClient } from '@/lib/supabase/admin'
 import { requireRole, ALL_ROLES } from '@/lib/api-auth'
 import { sendSms } from '@/lib/sms'
-import { getErpTrackingNumber } from '@/lib/erp'
+import { getErpShipmentInfo } from '@/lib/erp'
 import { NextRequest, NextResponse } from 'next/server'
 import type { OrderStatus, UserRole } from '@/lib/types'
 
@@ -141,10 +141,11 @@ export async function PATCH(
       break
 
     case 'SHIPPED': {
-      // 송장번호: Supabase 저장값 우선, 없으면 ERP 실시간 조회
+      // 송장번호: Supabase 저장값 우선, 없으면 ERP 실시간 조회 (택배사는 항상 ERP 기준)
+      const erp = await getErpShipmentInfo(orderNumber)
       let trackingNo: string | null = order.tracking_number ?? null
       if (!trackingNo) {
-        trackingNo = await getErpTrackingNumber(orderNumber)
+        trackingNo = erp.trackingNo
         if (trackingNo) {
           // ERP에서 조회 성공 시 Supabase에도 저장
           await supabase.from('orders').update({ tracking_number: trackingNo }).eq('id', id)
@@ -153,7 +154,7 @@ export async function PATCH(
       // 복수 송장이면 첫 번째만 SMS에 포함
       const firstTracking = trackingNo ? trackingNo.split('\n')[0] : null
       const trackingLine  = firstTracking
-        ? `송장번호: ${firstTracking}\n택배사: 한진택배\n`
+        ? `송장번호: ${firstTracking}\n${erp.carrier ? `택배사: ${erp.carrier}\n` : ''}`
         : ''
 
       await Promise.all([

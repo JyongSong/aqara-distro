@@ -33,7 +33,18 @@ export async function GET(req: NextRequest) {
           CAST(L.QT_GI  AS INT)           AS qty_shipped,
           CAST(L.QT_GIR - L.QT_GI AS INT) AS qty_pending,
           NULLIF(LTRIM(RTRIM(CZ.NO_SONG)),     '') AS cz_tracking_no,
-          NULLIF(LTRIM(RTRIM(CZ.CD_DLV_SHOP)), '') AS carrier_code,
+          COALESCE(
+            (SELECT TOP 1 NULLIF(LTRIM(RTRIM(Q.CD_DLV_SHOP)), '')
+             FROM NEOE.MM_QTIO Q
+             WHERE Q.NO_ISURCV = H.NO_GIR AND Q.CD_COMPANY = H.CD_COMPANY
+               AND NULLIF(LTRIM(RTRIM(Q.NO_SONG)), '') IS NOT NULL),
+            NULLIF(LTRIM(RTRIM(CZ.CD_DLV_SHOP)), '')
+          )                               AS carrier_code,
+          STUFF((SELECT DISTINCT '/' + LTRIM(RTRIM(Q.NO_SONG))
+                 FROM NEOE.MM_QTIO Q
+                 WHERE Q.NO_ISURCV = H.NO_GIR AND Q.CD_COMPANY = H.CD_COMPANY
+                   AND NULLIF(LTRIM(RTRIM(Q.NO_SONG)), '') IS NOT NULL
+                 FOR XML PATH('')), 1, 1, '') AS qtio_song,
           NULLIF(LTRIM(RTRIM(CZ.NM_RECEIVE)),  '') AS recipient_name,
           (SELECT TOP 1 NULLIF(LTRIM(RTRIM(P.NO_SONG)), '')
            FROM NEOE.CZ_PU_INOUT_CONF_PROC P
@@ -75,7 +86,7 @@ export async function GET(req: NextRequest) {
         ORDER BY H.DT_GIR DESC, H.NO_GIR, L.SEQ_GIR
       `)
 
-    // 송장번호: CZ_PU_INOUT_CONF_PROC(NO_GIR 직접 조회) 우선, 없으면 CZ_SA_ORDER
+    // 송장번호: MM_QTIO(한진/CJ 공통) 우선, 없으면 CZ_PU_INOUT_CONF_PROC(한진 연동), 그다음 CZ_SA_ORDER
     const data = result.recordset.map(row => {
       const seen = new Set<string>()
       const addNums = (raw: string | null) => {
@@ -85,8 +96,11 @@ export async function GET(req: NextRequest) {
           if (d.length >= 8) seen.add(d)
         })
       }
-      addNums(row.proc_song)
-      addNums(row.proc_rmk)
+      addNums(row.qtio_song)
+      if (seen.size === 0) {
+        addNums(row.proc_song)
+        addNums(row.proc_rmk)
+      }
       if (seen.size === 0) addNums(row.cz_tracking_no)
 
       return {
